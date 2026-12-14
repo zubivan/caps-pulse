@@ -10,29 +10,77 @@ struct LEDTarget {
     let element: IOHIDElement
 }
 
+func hex(_ code: IOReturn) -> String {
+    "0x" + String(UInt32(bitPattern: code), radix: 16)
+}
+
+func explain(_ code: IOReturn) -> String {
+    switch code {
+    case kIOReturnNotPermitted:
+        return "not permitted (Input Monitoring)"
+    case kIOReturnExclusiveAccess:
+        return "held exclusively by another process"
+    case kIOReturnNotPrivileged:
+        return "not privileged"
+    default:
+        return "error"
+    }
+}
+
+struct KeyboardReport {
+    let name: String
+    let openResult: IOReturn
+    let ledCount: Int
+}
+
 enum CapsLEDError: Error, CustomStringConvertible {
-    case openFailed(IOReturn)
     case noKeyboards
-    case noLEDs
+    case noUsableLEDs([KeyboardReport])
 
     var description: String {
         switch self {
-        case .openFailed(let code):
-            let hint = code == kIOReturnNotPermitted
-                ? " Grant Input Monitoring to your terminal in System Settings → Privacy & Security, then retry."
-                : ""
-            return "Could not open HID manager (IOReturn 0x\(String(UInt32(bitPattern: code), radix: 16)))." + hint
         case .noKeyboards:
             return "No keyboards found."
-        case .noLEDs:
-            return "Found keyboards, but none expose a Caps Lock LED element."
+        case .noUsableLEDs(let reports):
+            var lines = ["No keyboard with a Caps Lock LED could be opened:"]
+            for r in reports {
+                let status = r.openResult == kIOReturnSuccess
+                    ? "opened, \(r.ledCount) Caps Lock LED element(s)"
+                    : "open failed \(hex(r.openResult)) – \(explain(r.openResult))"
+                lines.append("  • \(r.name): \(status)")
+            }
+            if reports.contains(where: { $0.openResult == kIOReturnNotPermitted }) {
+                lines.append("")
+                lines.append(accessHint())
+            }
+            return lines.joined(separator: "\n")
         }
     }
 }
 
+func accessStatus() -> String {
+    switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
+    case kIOHIDAccessTypeGranted: return "granted"
+    case kIOHIDAccessTypeDenied: return "denied"
+    default: return "unknown (never asked)"
+    }
+}
+
+func accessHint() -> String {
+    """
+    Input Monitoring status for this process: \(accessStatus())
+    macOS checks the app that launched the binary, not the binary itself.
+    Add your terminal app (Terminal, iTerm, Ghostty, …) under
+    System Settings → Privacy & Security → Input Monitoring, then fully quit
+    and reopen the terminal. Run `capspulse --request-access` to trigger the prompt.
+    """
+}
+
 final class CapsLED {
     private let manager: IOHIDManager
+    private var opened: [IOHIDDevice] = []
     let targets: [LEDTarget]
+    let reports: [KeyboardReport]
 
     init() throws {
         manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -43,9 +91,8 @@ final class CapsLED {
         ]
         IOHIDManagerSetDeviceMatching(manager, keyboardMatch as CFDictionary)
 
-        let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard result == kIOReturnSuccess else { throw CapsLEDError.openFailed(result) }
-
+        // Don't open the manager as a whole: that fails if *any* keyboard refuses
+        // (e.g. one held exclusively). Open each device on its own instead.
         guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>, !devices.isEmpty else {
             throw CapsLEDError.noKeyboards
         }
@@ -56,16 +103,24 @@ final class CapsLED {
         ]
 
         var found: [LEDTarget] = []
+        var reports: [KeyboardReport] = []
         for device in devices {
-            guard let elements = IOHIDDeviceCopyMatchingElements(
+            let name = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Unknown keyboard"
+            let elements = IOHIDDeviceCopyMatchingElements(
                 device, ledMatch as CFDictionary, IOOptionBits(kIOHIDOptionsTypeNone)
-            ) as? [IOHIDElement] else { continue }
+            ) as? [IOHIDElement] ?? []
+
+            let result = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            reports.append(KeyboardReport(name: name, openResult: result, ledCount: elements.count))
+            guard result == kIOReturnSuccess else { continue }
+            opened.append(device)
             for element in elements {
                 found.append(LEDTarget(device: device, element: element))
             }
         }
-        guard !found.isEmpty else { throw CapsLEDError.noLEDs }
-        targets = found
+        self.reports = reports
+        self.targets = found
+        guard !found.isEmpty else { throw CapsLEDError.noUsableLEDs(reports) }
     }
 
     func set(_ on: Bool) {
@@ -87,7 +142,7 @@ final class CapsLED {
     }
 
     deinit {
-        IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        for d in opened { IOHIDDeviceClose(d, IOOptionBits(kIOHIDOptionsTypeNone)) }
     }
 }
 
@@ -102,7 +157,8 @@ func usage() -> Never {
 
       --times N       number of blinks (default 5)
       --interval MS   on/off duration in milliseconds (default 250)
-      --list          list keyboards with a Caps Lock LED and exit
+      --list          list keyboards, whether they could be opened, and exit
+      --request-access  ask macOS for Input Monitoring access
     """)
     exit(0)
 }
@@ -122,6 +178,10 @@ while let arg = args.next() {
         intervalMs = v
     case "--list":
         listOnly = true
+    case "--request-access":
+        let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        print("Input Monitoring: \(granted ? "granted" : "not granted – check System Settings, then restart your terminal")")
+        exit(granted ? 0 : 1)
     case "--help", "-h":
         usage()
     default:
@@ -139,9 +199,12 @@ do {
 }
 
 if listOnly {
-    for t in led.targets {
-        let name = IOHIDDeviceGetProperty(t.device, kIOHIDProductKey as CFString) as? String ?? "Unknown keyboard"
-        print("• \(name)")
+    print("Input Monitoring: \(accessStatus())")
+    for r in led.reports {
+        let status = r.openResult == kIOReturnSuccess
+            ? "\(r.ledCount) Caps Lock LED element(s)"
+            : "open failed \(hex(r.openResult)) – \(explain(r.openResult))"
+        print("• \(r.name): \(status)")
     }
     exit(0)
 }
